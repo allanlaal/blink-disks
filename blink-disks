@@ -1,0 +1,73 @@
+#!/bin/bash
+# blink-disks.sh — blink disk activity LEDs for given paths or all disks, quit on 'q'
+
+resolve_mount() {
+  local path="$1"
+  local realpath
+  realpath="$(readlink -f "$path")" || return 1
+  awk -v p="$realpath" '
+    BEGIN{best_len=0; best_mp=""}
+    $1 ~ /^\/dev\// {
+      if (index(p, $2) == 1 && length($2) > best_len) {
+        best_len=length($2)
+        best_mp=$2
+      }
+    }
+    END{if(best_mp!="") print best_mp}
+  ' /proc/mounts
+}
+
+blink_mount() {
+  local mnt="$1"
+  dd if=/dev/urandom of="$mnt/.blink.tmp" bs=512 count=1 conv=notrunc oflag=sync status=none 2>/dev/null
+}
+
+cleanup() {
+  echo -e "\nCleaning up..."
+  for mnt in "${mounts[@]}"; do
+    rm -f "$mnt/.blink.tmp" 2>/dev/null
+  done
+  echo "Done."
+  exit 0
+}
+
+# Trap Ctrl+C, SIGTERM, etc.
+trap cleanup SIGINT SIGTERM
+
+declare -A seen
+mounts=()
+
+if [ "$#" -gt 0 ]; then
+  for arg in "$@"; do
+    mnt=$(resolve_mount "$arg")
+    [ -n "$mnt" ] && [ -z "${seen[$mnt]}" ] && mounts+=("$mnt") && seen[$mnt]=1
+  done
+else
+  mapfile -t mounts < <(
+    awk '$1 ~ /^\/dev\// && $2 !~ /^\/(proc|sys|run|dev|tmp|boot|efi)/ {print $2}' /proc/mounts
+  )
+fi
+
+if [ "${#mounts[@]}" -eq 0 ]; then
+  echo "No valid mountpoints found." >&2
+  exit 1
+fi
+
+echo "Blinking activity LEDs for:"
+printf '  %s\n' "${mounts[@]}"
+echo "Press 'q' to quit and clean up."
+
+# Background input watcher
+(
+  while true; do
+    read -rsn1 key
+    [[ $key == "q" ]] && kill -TERM $$ >/dev/null 2>&1
+  done
+) &
+
+while true; do
+  for mnt in "${mounts[@]}"; do
+    blink_mount "$mnt"
+  done
+  sleep 0.5
+done
